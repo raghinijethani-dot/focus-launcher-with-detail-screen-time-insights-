@@ -107,7 +107,7 @@ import java.time.LocalDate
 
 /**
  * Page one of the launcher. Top to bottom: the clock, today's screen time in plain words under it,
- * the optional calendar section, up to five fast apps, and the two corner shortcuts. Text only.
+ * the optional calendar section, up to ten fast apps, and the two corner shortcuts. Text only.
  *
  * Gestures on empty space: long-press opens settings, swipe down pulls the notification shade,
  * swipe up jumps to search, double-tap locks the phone. Swiping left (handled by the pager that
@@ -315,6 +315,10 @@ fun HomeScreen(
             Fit(preferredRing, 24f, 7f, maxEvents = 2),
             Fit(preferredRing * 0.88f, 22f, 6f, maxEvents = 2),
             Fit(132.dp, 22f, 4f, maxEvents = 1),
+            // Many fast apps (up to ten): smaller type and tighter rows, so the list still fits without scrolling.
+            Fit(132.dp, 20f, 3f, maxEvents = 1),
+            Fit(132.dp, 18f, 2f, maxEvents = 1),
+            Fit(132.dp, 16f, 1f, maxEvents = 1),
         )
         val fit = options.firstOrNull { heightOf(it) <= available } ?: options.last()
         val ring = fit.ring.coerceAtLeast(132.dp)
