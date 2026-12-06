@@ -1,6 +1,7 @@
 package com.focus.launcher.ui.review
 
 import android.text.format.DateFormat
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -41,6 +42,7 @@ import com.focus.launcher.data.DayPeriod
 import com.focus.launcher.data.DayUsage
 import com.focus.launcher.data.Settings
 import com.focus.launcher.data.TimeFormat
+import com.focus.launcher.data.UsageSpan
 import com.focus.launcher.data.WeekSummary
 import com.focus.launcher.ui.components.FocusButton
 import com.focus.launcher.ui.components.Hairline
@@ -60,6 +62,8 @@ import com.focus.launcher.util.formatHour
 import com.focus.launcher.util.formatMinutes
 import com.focus.launcher.util.formatWeekRange
 import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle as JavaTextStyle
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -75,50 +79,108 @@ fun ReviewScreen(settings: Settings, initialWeek: LocalDate?, onBack: () -> Unit
         onPauseOrDispose { }
     }
 
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
-        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 24.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            T("←", Modifier.clickable(onClick = onBack).padding(horizontal = 12.dp, vertical = 10.dp), size = 22.sp)
-            T("Screen time", Modifier.weight(1f).padding(start = 4.dp), size = 22.sp, weight = FontWeight.Medium, maxLines = 1)
-        }
-        Row(Modifier.padding(horizontal = 24.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TabChip("Today", tab == 0) { tab = 0 }
-            TabChip("Week", tab == 1) { tab = 1 }
-        }
-        Hairline()
+    // Pages that open on top of the tabs (a part of the day, an app). They stack; back peels one off.
+    var pages by remember { mutableStateOf(listOf<Drill>()) }
+    val open: (Drill) -> Unit = { pages = pages + it }
+    val close: () -> Unit = { pages = pages.dropLast(1) }
+    BackHandler(enabled = pages.isNotEmpty(), onBack = close)
 
-        if (!hasAccess) {
-            Column(Modifier.padding(horizontal = 24.dp, vertical = 28.dp)) {
-                T("Focus needs usage access to show where your time goes.", size = 17.sp, lineHeight = 25.sp)
-                VSpace(8.dp)
-                T("The numbers are computed on this phone and never leave it.", size = 14.sp, color = c.dim, lineHeight = 20.sp)
-                VSpace(22.dp)
-                FocusButton("Allow usage access", primary = true) { Perms.openUsageAccess(context) }
+    Box(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 24.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                T("←", Modifier.clickable(onClick = onBack).padding(horizontal = 12.dp, vertical = 10.dp), size = 22.sp)
+                T("Screen time", Modifier.weight(1f).padding(start = 4.dp), size = 22.sp, weight = FontWeight.Medium, maxLines = 1)
             }
-            return@Column
-        }
+            Row(Modifier.padding(horizontal = 24.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TabChip("Today", tab == 0) { tab = 0 }
+                TabChip("Week", tab == 1) { tab = 1 }
+                TabChip("Month", tab == 2) { tab = 2 }
+            }
+            Hairline()
 
-        Crossfade(targetState = tab, animationSpec = tween(220), label = "review tab") { shown ->
-            if (shown == 0) TodayTab(settings) else WeekTab(settings, initialWeek)
+            if (!hasAccess) {
+                Column(Modifier.padding(horizontal = 24.dp, vertical = 28.dp)) {
+                    T("Focus needs usage access to show where your time goes.", size = 17.sp, lineHeight = 25.sp)
+                    VSpace(8.dp)
+                    T("The numbers are computed on this phone and never leave it.", size = 14.sp, color = c.dim, lineHeight = 20.sp)
+                    VSpace(22.dp)
+                    FocusButton("Allow usage access", primary = true) { Perms.openUsageAccess(context) }
+                }
+                return@Column
+            }
+
+            Crossfade(targetState = tab, animationSpec = tween(220), label = "review tab") { shown ->
+                when (shown) {
+                    0 -> TodayTab(settings, open)
+                    1 -> WeekTab(settings, initialWeek, open)
+                    else -> MonthTab(settings, open)
+                }
+            }
         }
+        pages.lastOrNull()?.let { page -> DrillHost(page, settings, open, close) }
     }
 }
 
 // ---- Today -----------------------------------------------------------------------------------
 
 @Composable
-private fun TodayTab(settings: Settings) {
+private fun TodayTab(settings: Settings, onOpen: (Drill) -> Unit) {
     val c = LocalFocusColors.current
-    val today by Graph.usage.today.collectAsStateWithLifecycle()
-    LaunchedEffect(Unit) { Graph.usage.refreshToday(maxAgeMs = 0) }
+    val locale = currentLocale()
+    val realToday = LocalDate.now()
+    // The day on show. Today by default; ‹ goes back through the days Focus has saved.
+    var day by rememberSaveable(stateSaver = LocalDateSaver) { mutableStateOf(realToday) }
+    val isToday = day == realToday
+    val live by Graph.usage.today.collectAsStateWithLifecycle()
+    var past by remember { mutableStateOf<DayUsage?>(null) }
+    LaunchedEffect(day) {
+        if (day == LocalDate.now()) {
+            Graph.usage.refreshToday(maxAgeMs = 0)
+        } else {
+            past = null
+            past = Graph.usage.loadDays(day, day)[day]
+        }
+    }
+    val loading = !isToday && past?.date != day
 
-    val all = today ?: DayUsage.empty(LocalDate.now())
+    val all = if (isToday) (live ?: DayUsage.empty(day)) else (past ?: DayUsage.empty(day))
     // Apps the user asked not to count are left out of every number here, and named at the end.
     val usage = remember(all, settings.notCounted) { all.without(settings.notCounted) }
     val leftOut = remember(all, settings.notCounted) {
         all.perApp.filter { it.key in settings.notCounted && it.value >= 60_000 }.entries.sortedByDescending { it.value }
     }
+    val span = remember(usage) { UsageSpan(listOf(usage), 1, "day") }
+    val title = if (isToday) "Today" else day.format(DateTimeFormatter.ofPattern("EEE, d MMM", locale))
+    val use24h = rememberUse24h(settings)
+
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
-        VSpace(26.dp)
+        DateSwitcher(
+            main = day.format(DateTimeFormatter.ofPattern("EEE, d MMM", locale)),
+            sub = when (day) {
+                realToday -> "Today"
+                realToday.minusDays(1) -> "Yesterday"
+                else -> day.year.toString()
+            },
+            canForward = day.isBefore(realToday),
+            onBack = { day = day.minusDays(1) },
+            onForward = { day = day.plusDays(1) },
+        )
+        if (loading) {
+            T("Adding up the day…", Modifier.padding(vertical = 40.dp), size = 16.sp, color = c.dim)
+            return@Column
+        }
+        if (!isToday && usage.total == 0L) {
+            VSpace(36.dp)
+            T("No screen time recorded for this day.", size = 17.sp)
+            VSpace(8.dp)
+            T(
+                "Android only keeps detailed usage for about a week. Focus saves each day from now on, so earlier days stay available.",
+                size = 14.sp, color = c.dim, lineHeight = 20.sp,
+            )
+            return@Column
+        }
+
+        VSpace(20.dp)
         T(formatDuration(usage.total), size = 54.sp, weight = FontWeight.Light, maxLines = 1)
         val share = (usage.total * 100f / 86_400_000f)
         T(
@@ -126,12 +188,28 @@ private fun TodayTab(settings: Settings) {
             size = 14.sp, color = c.dim,
         )
         VSpace(22.dp)
-        DayBar(usage.perHour, height = 18.dp, currentHour = java.time.LocalTime.now().hour)
+        DayBar(usage.perHour, height = 18.dp, currentHour = if (isToday) java.time.LocalTime.now().hour else null)
         VSpace(2.dp)
         HourScale()
 
+        if (usage.total > 0) {
+            // The same four parts of the day the week shows; tap one for its apps.
+            VSpace(30.dp)
+            Label("Parts of the day")
+            VSpace(8.dp)
+            PeriodRows(span, title, onOpen)
+            val busiest = usage.perHour.indices.maxByOrNull { usage.perHour[it] }
+            if (busiest != null) {
+                VSpace(6.dp)
+                T("Busiest hour: ${hourSpan(busiest, busiest + 1, use24h)}.", size = 14.sp, color = c.dim)
+            }
+
+            VSpace(32.dp)
+            TimeRangeSection(span, title, settings, onOpen)
+        }
+
         VSpace(34.dp)
-        Label("Apps today")
+        Label(if (isToday) "Apps today" else "Apps that day")
         VSpace(8.dp)
         val top = usage.topApps(12)
         if (top.isEmpty()) {
@@ -145,6 +223,7 @@ private fun TodayTab(settings: Settings) {
                 value = formatDuration(ms) + (limit?.let { " / ${formatMinutes(it.minutes)}" } ?: ""),
                 fraction = ms.toFloat() / max,
                 note = null,
+                onClick = { onOpen(Drill.App(span, title, pkg)) },
             )
         }
         if (leftOut.isNotEmpty()) {
@@ -158,10 +237,28 @@ private fun TodayTab(settings: Settings) {
     }
 }
 
+/** ‹ main › with a small line under the middle; the same switcher the week uses, for days and months. */
+@Composable
+private fun DateSwitcher(main: String, sub: String, canForward: Boolean, onBack: () -> Unit, onForward: () -> Unit) {
+    val c = LocalFocusColors.current
+    Row(Modifier.fillMaxWidth().padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        T("‹", Modifier.clickable(onClick = onBack).padding(horizontal = 14.dp, vertical = 6.dp), size = 26.sp, color = c.dim)
+        Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+            T(main, size = 17.sp, weight = FontWeight.Medium, maxLines = 1)
+            T(sub, size = 12.sp, color = c.dim, maxLines = 1)
+        }
+        T(
+            "›",
+            Modifier.clickable(enabled = canForward, onClick = onForward).padding(horizontal = 14.dp, vertical = 6.dp),
+            size = 26.sp, color = if (canForward) c.dim else c.line,
+        )
+    }
+}
+
 // ---- Week ------------------------------------------------------------------------------------
 
 @Composable
-private fun WeekTab(settings: Settings, initialWeek: LocalDate?) {
+private fun WeekTab(settings: Settings, initialWeek: LocalDate?, onOpen: (Drill) -> Unit) {
     val c = LocalFocusColors.current
     val context = LocalContext.current
     val locale = currentLocale()
@@ -277,6 +374,8 @@ private fun WeekTab(settings: Settings, initialWeek: LocalDate?) {
             TimeFormat.H24 -> true
             TimeFormat.H12 -> false
         }
+        val weekTitle = formatWeekRange(weekStart, weekStart.plusDays(6))
+        val span = remember(s) { UsageSpan(s.days, s.daysElapsed, "week") }
         for (period in DayPeriod.entries) {
             val ms = s.perPeriod[period] ?: 0L
             UsageRow(
@@ -285,12 +384,17 @@ private fun WeekTab(settings: Settings, initialWeek: LocalDate?) {
                 fraction = ms.toFloat() / (s.perPeriod.values.max().coerceAtLeast(1L)),
                 note = period.hours,
                 strong = period == s.peakPeriod,
+                onClick = { onOpen(Drill.Period(span, weekTitle, period)) },
             )
         }
         s.peakHour?.let { hour ->
             VSpace(6.dp)
             T("Busiest hour: ${formatHour(hour, use24h)} – ${formatHour(hour + 1, use24h)}.", size = 14.sp, color = c.dim)
         }
+
+        // Any hours of the week, added up across its days
+        VSpace(32.dp)
+        TimeRangeSection(span, weekTitle, settings, onOpen)
 
         // Apps
         VSpace(32.dp)
@@ -309,6 +413,7 @@ private fun WeekTab(settings: Settings, initialWeek: LocalDate?) {
                 value = "${formatDuration(app.total)}  ·  ${(app.total * 100f / s.total).roundToInt()}%",
                 fraction = app.total.toFloat() / appMax,
                 note = notes.joinToString("  ·  "),
+                onClick = { onOpen(Drill.App(span, weekTitle, app.packageName)) },
             )
         }
 
@@ -378,16 +483,130 @@ private fun Reflection(weekStart: LocalDate) {
     }
 }
 
+// ---- Month -----------------------------------------------------------------------------------
+
+@Composable
+private fun MonthTab(settings: Settings, onOpen: (Drill) -> Unit) {
+    val c = LocalFocusColors.current
+    val locale = currentLocale()
+    val today = LocalDate.now()
+    val currentMonth = YearMonth.from(today)
+    var month by rememberSaveable(stateSaver = YearMonthSaver) { mutableStateOf(currentMonth) }
+    var loaded by remember { mutableStateOf<UsageSpan?>(null) }
+    val use24h = rememberUse24h(settings)
+
+    LaunchedEffect(month, settings.notCounted) {
+        loaded = null
+        val first = month.atDay(1)
+        val usage = Graph.usage.loadDays(first, month.atEndOfMonth())
+        val days = (0 until month.lengthOfMonth()).map { i ->
+            val d = first.plusDays(i.toLong())
+            usage[d]?.without(settings.notCounted) ?: DayUsage.empty(d)
+        }
+        loaded = UsageSpan(days, days.count { !it.date.isAfter(today) }, "month")
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp)) {
+        DateSwitcher(
+            main = month.format(DateTimeFormatter.ofPattern("MMMM yyyy", locale)),
+            sub = when (month) {
+                currentMonth -> "This month"
+                currentMonth.minusMonths(1) -> "Last month"
+                else -> month.year.toString()
+            },
+            canForward = month.isBefore(currentMonth),
+            onBack = { month = month.minusMonths(1) },
+            onForward = { month = month.plusMonths(1) },
+        )
+        val s = loaded
+        if (s == null) {
+            T("Adding up the month…", Modifier.padding(vertical = 40.dp), size = 16.sp, color = c.dim)
+            return@Column
+        }
+        if (s.total == 0L) {
+            VSpace(36.dp)
+            T("No screen time recorded for this month.", size = 17.sp)
+            VSpace(8.dp)
+            T(
+                "Android only keeps detailed usage for about a week. Focus saves each day from now on, so earlier months stay available.",
+                size = 14.sp, color = c.dim, lineHeight = 20.sp,
+            )
+            return@Column
+        }
+        val title = month.format(DateTimeFormatter.ofPattern("MMMM yyyy", locale))
+
+        VSpace(22.dp)
+        T(formatDuration(s.total), size = 54.sp, weight = FontWeight.Light, maxLines = 1)
+        T("${formatDuration(s.total / s.daysCounted)} a day  ·  ${s.unlocks} unlocks", size = 14.sp, color = c.dim)
+
+        VSpace(30.dp)
+        Label("Day by day")
+        VSpace(4.dp)
+        val dayFormat = DateTimeFormatter.ofPattern("EEE, d MMM", locale)
+        SlotChart(
+            values = s.days.map { it.total },
+            tipTitle = { i -> s.days[i].date.format(dayFormat) },
+            tipValue = { i -> formatDuration(s.days[i].total) },
+            hint = "Tap a day to see its total",
+            axis = { MonthAxis(s.days.size) },
+        )
+
+        VSpace(32.dp)
+        Label("When you were on your phone")
+        VSpace(4.dp)
+        HourChart(s.perHour, (0 until 24).toList(), s.daysCounted, use24h)
+        VSpace(14.dp)
+        PeriodRows(s, title, onOpen)
+
+        VSpace(32.dp)
+        TimeRangeSection(s, title, settings, onOpen)
+
+        VSpace(32.dp)
+        Label("Where it went")
+        VSpace(8.dp)
+        val everyHour = (0 until 24).toList()
+        val apps = s.appsIn(everyHour, minMs = 60_000L).take(10)
+        val biggest = apps.firstOrNull()?.second ?: 1L
+        for ((pkg, ms) in apps) {
+            UsageRow(
+                label = Graph.apps.labelForPackage(pkg),
+                value = "${formatDuration(ms)}  ·  ${(ms * 100f / s.total).roundToInt()}%",
+                fraction = ms.toFloat() / biggest,
+                note = "mostly ${s.peakPeriod(pkg).label.lowercase()}  ·  ${s.daysUsed(pkg)} of ${s.daysCounted} days",
+                onClick = { onOpen(Drill.App(s, title, pkg)) },
+            )
+        }
+        VSpace(48.dp)
+    }
+}
+
+/** Day numbers under the month chart: first, last and two in between. */
+@Composable
+private fun MonthAxis(days: Int) {
+    val c = LocalFocusColors.current
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        for (k in 0..3) T((1 + (k * (days - 1) / 3f).roundToInt()).toString(), size = 10.sp, color = c.faint, maxLines = 1)
+    }
+}
+
 // ---- pieces ----------------------------------------------------------------------------------
 
-/** Name and value over a thin proportional bar. The list rows of both tabs. */
+/** Name and value over a thin proportional bar. The list rows of all tabs. */
 @Composable
-private fun UsageRow(label: String, value: String, fraction: Float, note: String?, strong: Boolean = false) {
+internal fun UsageRow(
+    label: String,
+    value: String,
+    fraction: Float,
+    note: String?,
+    strong: Boolean = false,
+    /** When set the row can be tapped (it opens a page) and shows a small arrow. */
+    onClick: (() -> Unit)? = null,
+) {
     val c = LocalFocusColors.current
-    Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+    Column(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(vertical = 9.dp)) {
         Row(verticalAlignment = Alignment.Bottom) {
             T(label, Modifier.weight(1f), size = 17.sp, weight = if (strong) FontWeight.Medium else FontWeight.Normal, maxLines = 1)
-            T(value, Modifier.padding(start = 12.dp), size = 14.sp, color = c.dim, maxLines = 1)
+            T(if (onClick != null) "$value  ›" else value, Modifier.padding(start = 12.dp), size = 14.sp, color = c.dim, maxLines = 1)
         }
         if (note != null) T(note, Modifier.padding(top = 2.dp), size = 12.sp, color = c.faint, maxLines = 1)
         VSpace(7.dp)
@@ -449,6 +668,11 @@ private fun times(n: Int): String = when (n) {
     2 -> "twice"
     else -> "$n times"
 }
+
+private val YearMonthSaver = androidx.compose.runtime.saveable.Saver<YearMonth, String>(
+    save = { it.toString() },
+    restore = { YearMonth.parse(it) },
+)
 
 private val LocalDateSaver = androidx.compose.runtime.saveable.Saver<LocalDate, String>(
     save = { it.toString() },
